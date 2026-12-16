@@ -1,0 +1,3 @@
+# Optional HTTP Bot API transport. MTProto streaming is the default and does not need aiogram.
+-r requirements.txt
+aiogram>=3.4,<4

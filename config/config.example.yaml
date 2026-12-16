@@ -1,15 +1,88 @@
 # KickArr Global Configuration
+# Add Kick channel slugs to this list.
 streamers:
   - jahrein
   - nymn
 
+database:
+  path: "data/kickarr.db"
+
 archive:
+  # Final local archive location. Relative paths are relative to the service working directory.
   download_path: "VODs"
+  # Scratch space used only when disk fallback is enabled.
+  temp_path: "VODs/.tmp"
+  filename_template: "%(upload_date)s - %(title)s [%(id)s].%(ext)s"
   check_interval_mins: 60
-  # Set to 1 to prevent Pi 3 from crashing
+  queue_check_interval_mins: 5
+  max_task_attempts: 5
   concurrent_downloads: 1
 
+  # Only start new discovery/upload tasks inside this daily window. A running VOD
+  # is always allowed to finish; it is not interrupted when the window closes.
+  active_hours:
+    enabled: false
+    start: "00:00"
+    end: "00:00"  # Equal start/end means all day when enabled.
+    timezone: "system"  # Or an IANA name such as "Europe/Istanbul".
+
+  # Stream yt-dlp output directly to Telegram using MTProto, with a disk fallback
+  # for deployments that have enough scratch storage.
+  transfer_mode: "stream"
+  fallback_to_disk: true
+  keep_local: false
+
+  backends:
+    - type: telegram_mtproto
+      enabled: true
+      required: true
+    # Optional Bot API adapter (standard API size limits; local server stages uploads).
+    # - type: telegram_bot_api
+    #   name: telegram_bot_api_backup
+    #   enabled: false
+    #   required: false
+
+telegram:
+  token_env: "TELEGRAM_BOT_TOKEN"
+  api_id_env: "TELEGRAM_API_ID"
+  api_hash_env: "TELEGRAM_API_HASH"
+  # Numeric chat ID or @channelusername. Bot must be a member/admin of destination.
+  chat_id: null
+  # Telethon auth/session file; small but sensitive. Keep it private and backed up.
+  session_path: "data/telegram_mtproto"
+  # yt-dlp stdout read size; affects buffering but never stages a complete VOD.
+  stream_read_bytes: 1048576
+  # MTProto parts must divide 512 KiB evenly; 524288 is the protocol maximum.
+  upload_part_bytes: 524288
+  # Higher concurrency may improve throughput but uses more memory.
+  in_flight_parts: 2
+  max_file_parts: 4000
+  part_retries: 3
+  request_retries: 5
+  connection_retries: 5
+  retry_delay_seconds: 1
+  flood_sleep_threshold_seconds: 60
+
+# Optional settings for the legacy HTTP Bot API backend.
+telegram_bot_api:
+  api_base_url: ""
+  local_bot_api_server: false
+  timeout_seconds: 3600
+  max_retries: 4
+  max_retry_after_seconds: 300
+  upload_chunk_bytes: 1048576
+
 quality:
-  # 1080 is fine, but 720 saves space and Pi CPU
   max_height: 1080
   save_chat_as_subtitles: true
+
+# Optional trusted Python extension classes.
+extensions:
+  enabled: false
+  required: false
+  plugins: []
+
+# Dashboard binds to localhost by default; expose only behind trusted auth/proxy.
+web:
+  host: "127.0.0.1"
+  port: 5000

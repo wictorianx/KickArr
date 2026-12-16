@@ -1,0 +1,70 @@
+# Private runtime configuration. Keep this file out of public commits.
+# Add Kick channel slugs after completing Telegram setup.
+streamers: []
+
+database:
+  path: "data/kickarr.db"
+
+archive:
+  download_path: "VODs"
+  temp_path: "VODs/.tmp"
+  filename_template: "%(upload_date)s - %(title)s [%(id)s].%(ext)s"
+  check_interval_mins: 60
+  queue_check_interval_mins: 5
+  max_task_attempts: 5
+  concurrent_downloads: 1
+
+  # Set enabled to true and choose a daily start/end window for new VOD tasks.
+  active_hours:
+    enabled: false
+    start: "00:00"
+    end: "00:00"
+    timezone: "system"
+
+  # Stream directly via MTProto; no complete local VOD or fallback download.
+  transfer_mode: "stream"
+  fallback_to_disk: false
+  keep_local: false
+
+  backends:
+    - type: telegram_mtproto
+      enabled: true
+      required: true
+
+telegram:
+  token_env: "TELEGRAM_BOT_TOKEN"
+  api_id_env: "TELEGRAM_API_ID"
+  api_hash_env: "TELEGRAM_API_HASH"
+  chat_id: null
+  session_path: "data/telegram_mtproto"
+  stream_read_bytes: 1048576
+  upload_part_bytes: 524288
+  in_flight_parts: 2
+  max_file_parts: 4000
+  part_retries: 3
+  request_retries: 5
+  connection_retries: 5
+  retry_delay_seconds: 1
+  flood_sleep_threshold_seconds: 60
+
+# Optional Bot API settings are unused by the MTProto backend.
+telegram_bot_api:
+  api_base_url: ""
+  local_bot_api_server: false
+  timeout_seconds: 3600
+  max_retries: 4
+  max_retry_after_seconds: 300
+  upload_chunk_bytes: 1048576
+
+quality:
+  max_height: 1080
+  save_chat_as_subtitles: true
+
+extensions:
+  enabled: false
+  required: false
+  plugins: []
+
+web:
+  host: "127.0.0.1"
+  port: 5000

@@ -3,12 +3,17 @@
 # Ensure we are in the script's directory
 cd "$(dirname "$0")"
 
+PYTHON="${PYTHON:-python3}"
+if [ -x ".venv/bin/python" ]; then
+    PYTHON=".venv/bin/python"
+fi
+
 echo "[*] Starting KickArr Scheduler..."
-python3 main.py &
+"$PYTHON" main.py &
 SCHEDULER_PID=$!
 
 echo "[*] Starting KickArr Web Dashboard..."
-python3 -m app.web &
+"$PYTHON" -m app.web &
 WEB_PID=$!
 
 echo "[+] KickArr is running."

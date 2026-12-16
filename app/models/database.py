@@ -1,7 +1,8 @@
 import sqlite3
 import os
 import logging
-from typing import List, Optional, Any
+import json
+from typing import List, Optional, Any, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -10,8 +11,11 @@ class KickDB:
 
     def __init__(self, db_path: str = "data/kickarr.db") -> None:
         """Initializes the database connection and ensures the schema exists."""
+        db_path = os.path.expanduser(db_path)
         try:
-            os.makedirs(os.path.dirname(db_path), exist_ok=True)
+            parent = os.path.dirname(db_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             # Add timeout to prevent locking errors with threaded scheduler
             self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
             self.conn.row_factory = sqlite3.Row
@@ -34,6 +38,42 @@ class KickDB:
                     url TEXT,
                     status TEXT DEFAULT 'pending',
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            columns = {row[1] for row in self.conn.execute("PRAGMA table_info(vods)")}
+            if "local_path" not in columns:
+                self.conn.execute("ALTER TABLE vods ADD COLUMN local_path TEXT")
+            if "attempts" not in columns:
+                self.conn.execute("ALTER TABLE vods ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            if "last_error" not in columns:
+                self.conn.execute("ALTER TABLE vods ADD COLUMN last_error TEXT")
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS vod_archive_segments (
+                    vod_id TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    segment_index INTEGER NOT NULL,
+                    remote_id TEXT,
+                    message_id TEXT,
+                    chat_id TEXT,
+                    message_url TEXT,
+                    metadata TEXT,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (vod_id, backend, segment_index),
+                    FOREIGN KEY (vod_id) REFERENCES vods(id)
+                )
+            """)
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS vod_archives (
+                    vod_id TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    remote_id TEXT,
+                    message_id TEXT,
+                    chat_id TEXT,
+                    message_url TEXT,
+                    metadata TEXT,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (vod_id, backend),
+                    FOREIGN KEY (vod_id) REFERENCES vods(id)
                 )
             """)
             self.conn.commit()
@@ -72,17 +112,137 @@ class KickDB:
             logger.error("Failed to fetch next task: %s", e)
             return None
 
+    def record_failure(self, v_id: str, error: str, max_attempts: int) -> str:
+        """Record an attempt and leave retryable failures queued for the next poll."""
+        try:
+            row = self.conn.execute("SELECT attempts FROM vods WHERE id = ?", (v_id,)).fetchone()
+            attempts = int(row["attempts"] or 0) if row else 0
+            status = "failed" if attempts >= max_attempts else "pending"
+            self.conn.execute(
+                "UPDATE vods SET status = ?, last_error = ? WHERE id = ?",
+                (status, error[:4000], v_id),
+            )
+            self.conn.commit()
+            return status
+        except sqlite3.Error as e:
+            logger.error("Failed to record error for %s: %s", v_id, e)
+            return "failed"
+
+    def requeue_failed(self, v_id: str) -> bool:
+        """Allow an operator to manually retry a task after its retry budget is exhausted."""
+        try:
+            cursor = self.conn.execute(
+                "UPDATE vods SET status = 'pending', attempts = 0, last_error = NULL WHERE id = ? AND status = 'failed'",
+                (v_id,),
+            )
+            self.conn.commit()
+            return cursor.rowcount == 1
+        except sqlite3.Error as e:
+            logger.error("Failed to requeue VOD %s: %s", v_id, e)
+            return False
+
+    def increment_attempts(self, v_id: str) -> int:
+        try:
+            self.conn.execute("UPDATE vods SET attempts = attempts + 1 WHERE id = ?", (v_id,))
+            self.conn.commit()
+            row = self.conn.execute("SELECT attempts FROM vods WHERE id = ?", (v_id,)).fetchone()
+            return int(row["attempts"]) if row else 1
+        except sqlite3.Error as e:
+            logger.error("Failed to increment attempts for %s: %s", v_id, e)
+            return 1
+
+    def recover_interrupted(self) -> int:
+        """Requeue work left in an in-progress state by an unclean shutdown."""
+        try:
+            cursor = self.conn.execute(
+                "UPDATE vods SET status = 'pending' WHERE status IN ('downloading', 'uploading', 'streaming')"
+            )
+            self.conn.commit()
+            return cursor.rowcount
+        except sqlite3.Error as e:
+            logger.error("Failed to recover interrupted VODs: %s", e)
+            return 0
+
     def update_status(self, v_id: str, status: str) -> None:
         """Updates the status of a VOD."""
         try:
             self.conn.execute(
-                "UPDATE vods SET status = ? WHERE id = ?", 
-                (status, v_id)
+                "UPDATE vods SET status = ?, last_error = CASE WHEN ? = 'completed' THEN NULL ELSE last_error END WHERE id = ?",
+                (status, status, v_id)
             )
             self.conn.commit()
             logger.info("VOD %s updated to %s", v_id, status)
         except sqlite3.Error as e:
             logger.error("Failed to update status for %s: %s", v_id, e)
+
+    def update_local_path(self, v_id: str, local_path: Optional[str]) -> None:
+        try:
+            self.conn.execute("UPDATE vods SET local_path = ? WHERE id = ?", (local_path, v_id))
+            self.conn.commit()
+        except sqlite3.Error as e:
+            logger.error("Failed to save local path for %s: %s", v_id, e)
+
+    def save_archive_segment(self, v_id: str, backend: str, segment_index: int, result: Any) -> None:
+        """Checkpoint one Telegram document so a restarted long upload can resume."""
+        try:
+            self.conn.execute("""
+                INSERT OR REPLACE INTO vod_archive_segments
+                    (vod_id, backend, segment_index, remote_id, message_id, chat_id, message_url, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                v_id,
+                backend,
+                segment_index,
+                result.remote_id,
+                result.message_id,
+                result.chat_id,
+                result.message_url,
+                json.dumps(result.metadata or {}),
+            ))
+            self.conn.commit()
+        except (sqlite3.Error, TypeError, ValueError) as e:
+            logger.error("Failed to checkpoint archive segment %s for %s: %s", segment_index, v_id, e)
+            raise
+
+    def get_archive_segments(self, v_id: str, backend: str) -> List[sqlite3.Row]:
+        try:
+            return self.conn.execute(
+                "SELECT * FROM vod_archive_segments WHERE vod_id = ? AND backend = ? ORDER BY segment_index",
+                (v_id, backend),
+            ).fetchall()
+        except sqlite3.Error as e:
+            logger.error("Failed to fetch archive segments for %s: %s", v_id, e)
+            return []
+
+    def save_archive_result(self, v_id: str, result: Any) -> None:
+        """Persist a backend reference so archived files can be monitored/restored."""
+        try:
+            self.conn.execute("""
+                INSERT OR REPLACE INTO vod_archives
+                    (vod_id, backend, remote_id, message_id, chat_id, message_url, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                v_id,
+                result.backend,
+                result.remote_id,
+                result.message_id,
+                result.chat_id,
+                result.message_url,
+                json.dumps(result.metadata or {}),
+            ))
+            self.conn.commit()
+        except (sqlite3.Error, TypeError, ValueError) as e:
+            logger.error("Failed to save archive reference for %s: %s", v_id, e)
+            raise
+
+    def get_archives(self, v_id: str) -> List[sqlite3.Row]:
+        try:
+            return self.conn.execute(
+                "SELECT * FROM vod_archives WHERE vod_id = ? ORDER BY created_at", (v_id,)
+            ).fetchall()
+        except sqlite3.Error as e:
+            logger.error("Failed to fetch archive references for %s: %s", v_id, e)
+            return []
 
     def get_history(self, limit: int = 50) -> List[sqlite3.Row]:
         """Retrieves the most recent VODs for the UI."""

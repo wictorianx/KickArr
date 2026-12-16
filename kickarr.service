@@ -10,13 +10,17 @@ Group=user
 # The absolute path to your project folder
 WorkingDirectory=/home/user/Desktop/codelair/kickarr
 
-# Path to your python executable and the main script
-# If you use a virtual environment, point this to /path/to/venv/bin/python3
-ExecStart=/usr/bin/python3 main.py
+# Run scheduler and local dashboard together; replace with your absolute run.sh path.
+ExecStart=/home/user/Desktop/codelair/kickarr/run.sh
+# Store Telegram bot token, API ID, and API hash in this root-readable file, not YAML.
+EnvironmentFile=-/etc/kickarr/kickarr.env
 
 # Restart the service if it crashes
 Restart=always
 RestartSec=10
+# Allow a running stream to finish; completed Telegram segments are checkpointed.
+KillMode=mixed
+TimeoutStopSec=600
 
 # Standard output/error logging
 StandardOutput=inherit
