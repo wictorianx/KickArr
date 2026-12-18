@@ -19,6 +19,8 @@ class KickDB:
             # Add timeout to prevent locking errors with threaded scheduler
             self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
             self.conn.row_factory = sqlite3.Row
+            # WAL mode allows concurrent readers + one writer, reducing lock contention
+            self.conn.execute("PRAGMA journal_mode=WAL")
             self._bootstrap()
         except OSError as e:
             logger.error("Failed to create database directory: %s", e)
@@ -101,11 +103,46 @@ class KickDB:
             logger.error("Failed to fetch pending VODs: %s", e)
             return []
 
+    def claim_next_task(self) -> Optional[sqlite3.Row]:
+        """Atomically claims and returns the next pending VOD task (FIFO).
+
+        Uses UPDATE ... RETURNING so concurrent scheduler instances cannot
+        both pick up the same task. The claimed task is set to 'downloading';
+        recover_interrupted() resets any stale 'downloading' tasks on restart.
+        """
+        try:
+            cursor = self.conn.execute(
+                "UPDATE vods SET status = 'downloading' WHERE id = ("
+                "SELECT id FROM vods WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
+                ") RETURNING *"
+            )
+            row = cursor.fetchone()
+            if row:
+                self.conn.commit()
+                return row
+            self.conn.commit()
+            return None
+        except sqlite3.Error as e:
+            self.conn.rollback()
+            logger.error("Failed to claim next task: %s", e)
+            return None
+
     def get_next_task(self) -> Optional[sqlite3.Row]:
-        """Retrieves the next pending VOD task (FIFO)."""
+        """Retrieves the next VOD task (FIFO). Prefers pending, falls back to failed.
+
+        Kept for backward compatibility; claim_next_task() is preferred for
+        concurrent queue processing.
+        """
         try:
             cursor = self.conn.execute(
                 "SELECT * FROM vods WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
+            )
+            row = cursor.fetchone()
+            if row:
+                return row
+            # No pending tasks; retry failed ones so they get another chance.
+            cursor = self.conn.execute(
+                "SELECT * FROM vods WHERE status = 'failed' ORDER BY created_at ASC LIMIT 1"
             )
             return cursor.fetchone()
         except sqlite3.Error as e:
@@ -155,7 +192,8 @@ class KickDB:
         """Requeue work left in an in-progress state by an unclean shutdown."""
         try:
             cursor = self.conn.execute(
-                "UPDATE vods SET status = 'pending' WHERE status IN ('downloading', 'uploading', 'streaming')"
+                "UPDATE vods SET status = 'pending', attempts = 0, last_error = NULL "
+                "WHERE status IN ('downloading', 'uploading', 'streaming', 'failed')"
             )
             self.conn.commit()
             return cursor.rowcount
@@ -254,6 +292,33 @@ class KickDB:
         except sqlite3.Error as e:
             logger.error("Failed to fetch history: %s", e)
             return []
+
+
+    def cleanup_old_failed(self, days: int = 30) -> int:
+        """Delete failed VOD tasks and their archive records older than N days."""
+        try:
+            self.conn.execute(
+                "DELETE FROM vod_archive_segments WHERE vod_id IN "
+                "(SELECT id FROM vods WHERE status = 'failed' "
+                "AND created_at < datetime('now', ? || ' days'))",
+                (f'-{days}',),
+            )
+            self.conn.execute(
+                "DELETE FROM vod_archives WHERE vod_id IN "
+                "(SELECT id FROM vods WHERE status = 'failed' "
+                "AND created_at < datetime('now', ? || ' days'))",
+                (f'-{days}',),
+            )
+            cursor = self.conn.execute(
+                "DELETE FROM vods WHERE status = 'failed' "
+                "AND created_at < datetime('now', ? || ' days')",
+                (f'-{days}',),
+            )
+            self.conn.commit()
+            return cursor.rowcount
+        except sqlite3.Error as e:
+            logger.error("Failed to cleanup old failed VODs: %s", e)
+            return 0
 
     def close(self) -> None:
         """Closes the database connection."""

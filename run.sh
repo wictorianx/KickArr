@@ -3,6 +3,13 @@
 # Ensure we are in the script's directory
 cd "$(dirname "$0")"
 
+# Load environment variables from .env file in project directory
+if [ -f ".env" ]; then
+    set -a
+    source .env
+    set +a
+fi
+
 PYTHON="${PYTHON:-python3}"
 if [ -x ".venv/bin/python" ]; then
     PYTHON=".venv/bin/python"

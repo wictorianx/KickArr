@@ -1,7 +1,13 @@
 """yt-dlp commands and bounded-memory stdout streaming."""
 import asyncio
+import logging
+import os
 import subprocess
+import sys
+import threading
 from typing import Any, Dict, List
+
+logger = logging.getLogger(__name__)
 
 
 class YtDlpStream:
@@ -11,6 +17,20 @@ class YtDlpStream:
         self.process = process
         self.filename = filename
         self.chunk_size = chunk_size
+        self._stderr_chunks: list = []
+        self._stderr_thread: threading.Thread | None = None
+        if process.stderr is not None:
+            self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+            self._stderr_thread.start()
+
+    def _drain_stderr(self) -> None:
+        """Read yt-dlp stderr in a background thread so the pipe never blocks."""
+        assert self.process.stderr is not None
+        while True:
+            chunk = self.process.stderr.read(4096)
+            if not chunk:
+                break
+            self._stderr_chunks.append(chunk)
 
     async def chunks(self):
         if self.process.stdout is None:
@@ -23,6 +43,15 @@ class YtDlpStream:
             yield chunk
         loop = asyncio.get_running_loop()
         return_code = await loop.run_in_executor(None, self.process.wait)
+        if self._stderr_thread:
+            self._stderr_thread.join(timeout=5)
+        # Log any stderr output
+        if self._stderr_chunks:
+            text = b"".join(self._stderr_chunks).decode("utf-8", errors="replace").strip()
+            if text:
+                for line in text.splitlines():
+                    if line.strip():
+                        logger.warning("yt-dlp: %s", line)
         if return_code:
             raise subprocess.CalledProcessError(return_code, self.process.args)
 
@@ -39,14 +68,23 @@ class YtDlpStream:
             self.process.stdout.close()
 
 
+def _yt_dlp_path(config: Dict[str, Any]) -> str:
+    """Return the yt-dlp executable path, preferring the virtual environment."""
+    venv_path = os.path.join(sys.prefix, "bin", "yt-dlp")
+    if os.path.exists(venv_path):
+        return venv_path
+    return "yt-dlp"
+
+
 def _max_height(config: Dict[str, Any]) -> int:
     return int(config.get("quality", {}).get("max_height", 1080))
 
 
 def build_download_command(url: str, output_template: str, config: Dict[str, Any]) -> List[str]:
     max_height = _max_height(config)
+    yt_dlp = _yt_dlp_path(config)
     return [
-        "yt-dlp", url,
+        yt_dlp, url,
         "-o", output_template,
         "-f", "bestvideo[height<=%s]+bestaudio/best[height<=%s]/best" % (max_height, max_height),
         "--hls-use-mpegts",
@@ -61,14 +99,16 @@ def build_download_command(url: str, output_template: str, config: Dict[str, Any
 def build_stream_command(url: str, config: Dict[str, Any]) -> List[str]:
     """Use a single muxed format so yt-dlp can emit a sequential media stream."""
     max_height = _max_height(config)
+    yt_dlp = _yt_dlp_path(config)
     return [
-        "yt-dlp", url,
+        yt_dlp, url,
         "-o", "-",
         "-f", "best[height<=%s][acodec!=none]/best[acodec!=none]" % max_height,
         "--hls-use-mpegts",
         "--no-part",
         "--no-warnings",
         "--quiet",
+        "--concurrent-fragments", "8",
     ]
 
 
@@ -77,7 +117,7 @@ def start_stream(url: str, config: Dict[str, Any], filename: str) -> YtDlpStream
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         bufsize=0,
     )
     return YtDlpStream(

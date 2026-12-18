@@ -4,6 +4,7 @@ from typing import Dict, Any
 from apscheduler.schedulers.background import BackgroundScheduler
 from app.core.scanner import sync_all
 from app.downloader import process_queue
+from app.models.database import KickDB
 
 logger = logging.getLogger(__name__)
 
@@ -32,15 +33,34 @@ def create_scheduler(config: Dict[str, Any]) -> BackgroundScheduler:
         next_run_time=datetime.now(),
     )
     
-    # Process one VOD at a time; retries are naturally spaced by this interval.
+    # Process multiple VODs concurrently to overcome per-account Telegram upload cap.
+    # Each VOD gets ~744 KiB/s; N concurrent = N x throughput.
     queue_interval = config.get('archive', {}).get('queue_check_interval_mins', 5)
     scheduler.add_job(
         process_queue,
         "interval",
         minutes=queue_interval,
-        max_instances=1,
+        max_instances=3,
         args=[config],
         next_run_time=datetime.now(),
     )
 
+    # Cleanup old failed VODs daily
+    cleanup_interval = config.get('archive', {}).get('cleanup_interval_hours', 24)
+    scheduler.add_job(
+        lambda: _cleanup_old_failed(config),
+        'interval',
+        hours=cleanup_interval,
+        next_run_time=datetime.now(),
+    )
+
     return scheduler
+
+
+def _cleanup_old_failed(config: Dict[str, Any]) -> None:
+    db_path = config.get('database', {}).get('path', 'data/kickarr.db')
+    days = config.get('archive', {}).get('cleanup_failed_after_days', 30)
+    with KickDB(db_path) as db:
+        removed = db.cleanup_old_failed(days)
+    if removed:
+        logger.info('Cleaned up %s old failed VOD task(s)', removed)

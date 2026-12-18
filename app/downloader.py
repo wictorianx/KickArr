@@ -149,7 +149,7 @@ def process_queue(config: Dict[str, Any]) -> None:
         return
 
     with KickDB(_database_path(config)) as db:
-        task = db.get_next_task()
+        task = db.claim_next_task()
         if not task:
             return
 

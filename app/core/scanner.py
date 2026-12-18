@@ -27,13 +27,15 @@ def sync_all(streamer_slugs: List[str], db_path: str = "data/kickarr.db", config
                 for video in channel.videos:
                     if not hasattr(video, "id"):
                         continue
-                    # KickAPI's public VOD list may omit `source`; yt-dlp can
-                    # resolve the stable VOD page URL when a UUID is available.
-                    video_url = getattr(video, "stream", None)
+                    # Prefer the stable VOD page URL (UUID-based) so yt-dlp can
+                    # always resolve the current stream. KickAPI's `stream`/source
+                    # HLS URLs are short-lived and expire, causing retries to fail.
+                    video_url = None
+                    video_uuid = getattr(video, "uuid", None)
+                    if video_uuid:
+                        video_url = "https://kick.com/%s/videos/%s" % (slug, video_uuid)
                     if not video_url:
-                        video_uuid = getattr(video, "uuid", None)
-                        if video_uuid:
-                            video_url = "https://kick.com/%s/videos/%s" % (slug, video_uuid)
+                        video_url = getattr(video, "stream", None)
                     if not video_url:
                         logger.debug("Skipping VOD %s without a source URL or UUID", video.id)
                         continue

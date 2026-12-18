@@ -127,11 +127,15 @@ class TelegramMTProtoUploader:
         if self.chat_id is None or self.chat_id == "":
             raise ValueError("telegram.chat_id must be configured")
 
+        self._config = config
+        self._entry = entry or {}
+        self._build_settings()
         self.part_size = int(self.settings.get("upload_part_bytes", 512 * 1024))
         if self.part_size < 1024 or self.part_size > 512 * 1024 or (512 * 1024) % self.part_size:
             raise ValueError("telegram.upload_part_bytes must divide 512 KiB evenly")
         self.max_parts = max(1, int(self.settings.get("max_file_parts", 4000)))
         self.in_flight_parts = max(1, int(self.settings.get("in_flight_parts", 2)))
+        self.concurrent_clients = max(1, int(self.settings.get("concurrent_clients", 1)))
         self.part_retries = max(1, int(self.settings.get("part_retries", 3)))
         self.source_read_bytes = max(1024, int(self.settings.get(
             "stream_read_bytes", self.settings.get("source_read_bytes", 1024 * 1024)
@@ -142,6 +146,18 @@ class TelegramMTProtoUploader:
         session_dir = os.path.dirname(self.session_path)
         if session_dir:
             os.makedirs(session_dir, exist_ok=True)
+
+    def _build_settings(self) -> None:
+        """Merge live config with backend entry settings."""
+        self.settings = dict(self._config.get("telegram", {}))
+        self.settings.update(self._entry.get("settings", {}))
+
+    def reload_settings(self) -> None:
+        """Re-read settings from the live config (for SIGHUP hot-reload)."""
+        self._build_settings()
+        self.in_flight_parts = max(1, int(self.settings.get("in_flight_parts", 2)))
+        self.part_retries = max(1, int(self.settings.get("part_retries", 3)))
+        logger.info("Reloaded uploader settings: in_flight_parts=%s", self.in_flight_parts)
 
     @property
     def segment_size_bytes(self) -> int:
@@ -218,14 +234,23 @@ class TelegramMTProtoUploader:
             if isinstance(result, BaseException):
                 raise result
 
-    async def _upload_segment_parts(self, client: TelegramClient, file_id: int,
+    async def _upload_segment_parts(self, clients: list, file_id: int,
                                     reader: _AsyncByteReader, vod_id: str):
-        """Upload one <=max_parts Telegram document, returning bytes/part count/full."""
+        """Upload one <=max_parts Telegram document, returning bytes/part count/full.
+
+        Distributes MTProto SaveBigFilePart requests across multiple TelegramClient
+        connections (round-robin) so parts upload in parallel over separate TCP
+        connections. Each part carries its ``file_part`` index so Telegram reassembles
+        them correctly regardless of upload order or connection.
+        """
         segment_bytes = 0
         part_index = 0
         buffer = bytearray()
-        batch = []
+        num_clients = len(clients)
+        semaphores = [asyncio.Semaphore(self.in_flight_parts) for _ in range(num_clients)]
+        pending: list = []
         last_log_bytes = 0
+        rr = 0
 
         while segment_bytes < self.segment_size_bytes:
             chunk = await reader.read(min(self.source_read_bytes, self.segment_size_bytes - segment_bytes))
@@ -238,23 +263,33 @@ class TelegramMTProtoUploader:
             while len(buffer) > self.part_size:
                 part = bytes(buffer[:self.part_size])
                 del buffer[:self.part_size]
-                batch.append(asyncio.create_task(
+                idx = rr % num_clients
+                rr += 1
+                client = clients[idx]
+                await semaphores[idx].acquire()
+                task = asyncio.create_task(
                     self._save_part(client, file_id, part_index, -1, part)
-                ))
+                )
+                task.add_done_callback(lambda t, i=idx: semaphores[i].release())
+                pending.append(task)
                 part_index += 1
-                if len(batch) >= self.in_flight_parts:
-                    await self._finish_batch(batch)
                 if segment_bytes - last_log_bytes >= 100 * 1024 * 1024:
                     logger.info("Streamed %s MiB of VOD %s to Telegram", segment_bytes // (1024 * 1024), vod_id)
                     last_log_bytes = segment_bytes
+
+        # Wait for all pending parts to complete and surface any errors.
+        if pending:
+            results = await asyncio.gather(*pending, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
         if segment_bytes == 0:
             return 0, 0, False
         total_parts = (segment_bytes + self.part_size - 1) // self.part_size
         if total_parts > self.max_parts or not buffer:
             raise PermanentArchiveError("VOD segment exceeds the configured Telegram part limit")
-        await self._finish_batch(batch)
-        await self._save_part(client, file_id, part_index, total_parts, bytes(buffer))
+        await self._save_part(clients[0], file_id, part_index, total_parts, bytes(buffer))
         return segment_bytes, total_parts, segment_bytes == self.segment_size_bytes
 
     async def _send_segment(self, client: TelegramClient, chat: Any, file_id: int,
@@ -306,9 +341,20 @@ class TelegramMTProtoUploader:
     async def _upload_source(self, source: Any, vod: Dict[str, Any],
                              completed_segments: Optional[List[Any]] = None,
                              on_segment: Any = None) -> ArchiveResult:
-        client = self._create_client()
+        num_clients = self.concurrent_clients
+        clients = [self._create_client()]
+        for _ in range(1, num_clients):
+            from telethon.sessions import StringSession
+            clients.append(TelegramClient(
+                StringSession(), self.api_id, self.api_hash,
+                request_retries=int(self.settings.get("request_retries", 5)),
+                connection_retries=int(self.settings.get("connection_retries", 5)),
+                retry_delay=int(self.settings.get("retry_delay_seconds", 1)),
+                flood_sleep_threshold=int(self.settings.get("flood_sleep_threshold_seconds", 60)),
+            ))
         try:
-            await client.start(bot_token=self.token)
+            await asyncio.gather(*[c.start(bot_token=self.token) for c in clients])
+            client = clients[0]
             chat = await self._resolve_chat(client)
             await self._verify_send_rights(client, chat)
             reader = _AsyncByteReader(source.chunks())
@@ -327,7 +373,7 @@ class TelegramMTProtoUploader:
             while True:
                 file_id = helpers.generate_random_long()
                 segment_bytes, total_parts, full_segment = await self._upload_segment_parts(
-                    client, file_id, reader, vod["id"],
+                    clients, file_id, reader, vod["id"],
                 )
                 if segment_bytes == 0:
                     break
@@ -371,7 +417,7 @@ class TelegramMTProtoUploader:
                 },
             )
         finally:
-            await _close_client(client)
+            await asyncio.gather(*[_close_client(c) for c in clients], return_exceptions=True)
 
     async def _download(self, remote_id: str, destination: str) -> str:
         manifest = json.loads(remote_id)
