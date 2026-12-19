@@ -33,14 +33,14 @@ def create_scheduler(config: Dict[str, Any]) -> BackgroundScheduler:
         next_run_time=datetime.now(),
     )
     
-    # Process multiple VODs concurrently to overcome per-account Telegram upload cap.
-    # Each VOD gets ~744 KiB/s; N concurrent = N x throughput.
+    # Process one VOD at a time. Concurrent MTProto clients overwhelm Telegram
+    # and cause connection resets; single-stream keeps each upload stable.
     queue_interval = config.get('archive', {}).get('queue_check_interval_mins', 5)
     scheduler.add_job(
         process_queue,
         "interval",
         minutes=queue_interval,
-        max_instances=3,
+        max_instances=1,
         args=[config],
         next_run_time=datetime.now(),
     )

@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import threading
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -80,25 +80,31 @@ def _max_height(config: Dict[str, Any]) -> int:
     return int(config.get("quality", {}).get("max_height", 1080))
 
 
-def build_download_command(url: str, output_template: str, config: Dict[str, Any]) -> List[str]:
-    max_height = _max_height(config)
+def build_download_command(url: str, output_template: str, config: Dict[str, Any], height: Optional[int] = None) -> List[str]:
+    max_height = height if height is not None else _max_height(config)
     yt_dlp = _yt_dlp_path(config)
     return [
         yt_dlp, url,
         "-o", output_template,
         "-f", "bestvideo[height<=%s]+bestaudio/best[height<=%s]/best" % (max_height, max_height),
         "--hls-use-mpegts",
+        "--hls-use-mpegts",
         "--no-part",
         "--no-warnings",
         "--no-progress",
         "--no-simulate",
         "--print", "after_move:filepath",
+        "--paths", "temp:/home/pi/repos/kickarr/VODs/.tmp",
     ]
 
 
-def build_stream_command(url: str, config: Dict[str, Any]) -> List[str]:
-    """Use a single muxed format so yt-dlp can emit a sequential media stream."""
-    max_height = _max_height(config)
+def build_stream_command(url: str, config: Dict[str, Any], height: Optional[int] = None) -> List[str]:
+    """Use a single muxed format so yt-dlp can emit a sequential media stream.
+
+    ``height`` caps the selected resolution (e.g. 160, 720, 1080). When omitted,
+    the configured ``quality.max_height`` is used.
+    """
+    max_height = height if height is not None else _max_height(config)
     yt_dlp = _yt_dlp_path(config)
     return [
         yt_dlp, url,
@@ -109,16 +115,24 @@ def build_stream_command(url: str, config: Dict[str, Any]) -> List[str]:
         "--no-warnings",
         "--quiet",
         "--concurrent-fragments", "8",
+        "--retries", "10",
+        "--fragment-retries", "10",
+        "--paths", "temp:/home/pi/repos/kickarr/VODs/.tmp",
     ]
 
 
-def start_stream(url: str, config: Dict[str, Any], filename: str) -> YtDlpStream:
-    command = build_stream_command(url, config)
+def _temp_path() -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "VODs", ".tmp")
+
+
+def start_stream(url: str, config: Dict[str, Any], filename: str, height: Optional[int] = None) -> YtDlpStream:
+    command = build_stream_command(url, config, height=height)
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
+        cwd=_temp_path(),
     )
     return YtDlpStream(
         process,
@@ -128,3 +142,21 @@ def start_stream(url: str, config: Dict[str, Any], filename: str) -> YtDlpStream
             config.get("telegram", {}).get("upload_chunk_bytes", 1024 * 1024),
         )),
     )
+
+
+class _BytesStream:
+    """In-memory byte stream compatible with YtDlpStream's interface."""
+
+    def __init__(self, data: bytes, filename: str):
+        self.data = data
+        self.filename = filename
+        self._offset = 0
+
+    async def chunks(self):
+        while self._offset < len(self.data):
+            chunk = self.data[self._offset:self._offset + 1024 * 1024]
+            self._offset += len(chunk)
+            yield chunk
+
+    async def close(self) -> None:
+        return None

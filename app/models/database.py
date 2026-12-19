@@ -49,10 +49,13 @@ class KickDB:
                 self.conn.execute("ALTER TABLE vods ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
             if "last_error" not in columns:
                 self.conn.execute("ALTER TABLE vods ADD COLUMN last_error TEXT")
+            if "audio_path" not in columns:
+                self.conn.execute("ALTER TABLE vods ADD COLUMN audio_path TEXT")
             self.conn.execute("""
                 CREATE TABLE IF NOT EXISTS vod_archive_segments (
                     vod_id TEXT NOT NULL,
                     backend TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'main',
                     segment_index INTEGER NOT NULL,
                     remote_id TEXT,
                     message_id TEXT,
@@ -60,24 +63,78 @@ class KickDB:
                     message_url TEXT,
                     metadata TEXT,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (vod_id, backend, segment_index),
+                    PRIMARY KEY (vod_id, backend, kind, segment_index),
                     FOREIGN KEY (vod_id) REFERENCES vods(id)
                 )
             """)
+            # Migrate existing tables that predate the ``kind`` column.
+            columns = {row[1] for row in self.conn.execute("PRAGMA table_info(vod_archive_segments)")}
+            if "kind" not in columns:
+                self.conn.execute("ALTER TABLE vod_archive_segments RENAME TO vod_archive_segments_old")
+                self.conn.execute("""
+                    CREATE TABLE vod_archive_segments (
+                        vod_id TEXT NOT NULL,
+                        backend TEXT NOT NULL,
+                        kind TEXT NOT NULL DEFAULT 'main',
+                        segment_index INTEGER NOT NULL,
+                        remote_id TEXT,
+                        message_id TEXT,
+                        chat_id TEXT,
+                        message_url TEXT,
+                        metadata TEXT,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (vod_id, backend, kind, segment_index),
+                        FOREIGN KEY (vod_id) REFERENCES vods(id)
+                    )
+                """)
+                self.conn.execute("""
+                    INSERT INTO vod_archive_segments
+                        (vod_id, backend, kind, segment_index, remote_id, message_id, chat_id, message_url, metadata, created_at)
+                    SELECT vod_id, backend, 'main', segment_index, remote_id, message_id, chat_id, message_url, metadata, created_at
+                    FROM vod_archive_segments_old
+                """)
+                self.conn.execute("DROP TABLE vod_archive_segments_old")
+
             self.conn.execute("""
                 CREATE TABLE IF NOT EXISTS vod_archives (
                     vod_id TEXT NOT NULL,
                     backend TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'main',
                     remote_id TEXT,
                     message_id TEXT,
                     chat_id TEXT,
                     message_url TEXT,
                     metadata TEXT,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (vod_id, backend),
+                    PRIMARY KEY (vod_id, backend, kind),
                     FOREIGN KEY (vod_id) REFERENCES vods(id)
                 )
             """)
+            columns = {row[1] for row in self.conn.execute("PRAGMA table_info(vod_archives)")}
+            if "kind" not in columns:
+                self.conn.execute("ALTER TABLE vod_archives RENAME TO vod_archives_old")
+                self.conn.execute("""
+                    CREATE TABLE vod_archives (
+                        vod_id TEXT NOT NULL,
+                        backend TEXT NOT NULL,
+                        kind TEXT NOT NULL DEFAULT 'main',
+                        remote_id TEXT,
+                        message_id TEXT,
+                        chat_id TEXT,
+                        message_url TEXT,
+                        metadata TEXT,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (vod_id, backend, kind),
+                        FOREIGN KEY (vod_id) REFERENCES vods(id)
+                    )
+                """)
+                self.conn.execute("""
+                    INSERT INTO vod_archives
+                        (vod_id, backend, kind, remote_id, message_id, chat_id, message_url, metadata, created_at)
+                    SELECT vod_id, backend, 'main', remote_id, message_id, chat_id, message_url, metadata, created_at
+                    FROM vod_archives_old
+                """)
+                self.conn.execute("DROP TABLE vod_archives_old")
             self.conn.commit()
         except sqlite3.Error as e:
             logger.error("Database bootstrap failed: %s", e)
@@ -220,16 +277,24 @@ class KickDB:
         except sqlite3.Error as e:
             logger.error("Failed to save local path for %s: %s", v_id, e)
 
-    def save_archive_segment(self, v_id: str, backend: str, segment_index: int, result: Any) -> None:
+    def update_audio_path(self, v_id: str, audio_path: Optional[str]) -> None:
+        try:
+            self.conn.execute("UPDATE vods SET audio_path = ? WHERE id = ?", (audio_path, v_id))
+            self.conn.commit()
+        except sqlite3.Error as e:
+            logger.error("Failed to save audio path for %s: %s", v_id, e)
+
+    def save_archive_segment(self, v_id: str, backend: str, segment_index: int, result: Any, kind: str = "main") -> None:
         """Checkpoint one Telegram document so a restarted long upload can resume."""
         try:
             self.conn.execute("""
                 INSERT OR REPLACE INTO vod_archive_segments
-                    (vod_id, backend, segment_index, remote_id, message_id, chat_id, message_url, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (vod_id, backend, kind, segment_index, remote_id, message_id, chat_id, message_url, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 v_id,
                 backend,
+                kind,
                 segment_index,
                 result.remote_id,
                 result.message_id,
@@ -242,26 +307,27 @@ class KickDB:
             logger.error("Failed to checkpoint archive segment %s for %s: %s", segment_index, v_id, e)
             raise
 
-    def get_archive_segments(self, v_id: str, backend: str) -> List[sqlite3.Row]:
+    def get_archive_segments(self, v_id: str, backend: str, kind: str = "main") -> List[sqlite3.Row]:
         try:
             return self.conn.execute(
-                "SELECT * FROM vod_archive_segments WHERE vod_id = ? AND backend = ? ORDER BY segment_index",
-                (v_id, backend),
+                "SELECT * FROM vod_archive_segments WHERE vod_id = ? AND backend = ? AND kind = ? ORDER BY segment_index",
+                (v_id, backend, kind),
             ).fetchall()
         except sqlite3.Error as e:
             logger.error("Failed to fetch archive segments for %s: %s", v_id, e)
             return []
 
-    def save_archive_result(self, v_id: str, result: Any) -> None:
+    def save_archive_result(self, v_id: str, result: Any, kind: str = "main") -> None:
         """Persist a backend reference so archived files can be monitored/restored."""
         try:
             self.conn.execute("""
                 INSERT OR REPLACE INTO vod_archives
-                    (vod_id, backend, remote_id, message_id, chat_id, message_url, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (vod_id, backend, kind, remote_id, message_id, chat_id, message_url, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 v_id,
                 result.backend,
+                kind,
                 result.remote_id,
                 result.message_id,
                 result.chat_id,

@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+.env
+.env.local
+
+# KickArr runtime data
+VODs/
+data/kickarr.db
+*.log
+
+# OS
+.DS_Store

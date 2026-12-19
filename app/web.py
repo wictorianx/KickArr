@@ -46,7 +46,7 @@ TEMPLATE = """
                 <td class="status-{{ vod.status }}">{{ vod.status|upper }}</td>
                 <td>
                     {% for archive in vod.archives %}
-                        {% if archive.message_url %}<a href="{{ archive.message_url }}" target="_blank" rel="noopener">{{ archive.backend }}</a>{% else %}{{ archive.backend }}{% endif %}
+                        {% if archive.message_url %}<a href="{{ archive.message_url }}" target="_blank" rel="noopener">{{ archive.backend }} ({{ archive.kind }})</a>{% else %}{{ archive.backend }} ({{ archive.kind }}){% endif %}
                     {% else %}
                         {% if vod.local_path %}Local copy{% else %}—{% endif %}
                     {% endfor %}

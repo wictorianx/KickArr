@@ -1,17 +1,25 @@
 import asyncio
+import json
 import logging
 import os
 import re
 import shutil
 import subprocess
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from app.archive.base import PermanentArchiveError
 from app.archive.extensions import ExtensionManager
 from app.archive.factory import create_backends
 from app.core.active_hours import within_active_hours
-from app.downloaders.ytdlp import build_download_command, start_stream
+from app.downloaders.ytdlp import build_download_command, start_stream, _BytesStream, _temp_path
 from app.models.database import KickDB
+
+
+class _PermanentStreamError(Exception):
+    """Wrapper to re-raise PermanentArchiveError from _upload_stream's resolution loop."""
+    def __init__(self, exc: PermanentArchiveError):
+        self.exc = exc
+        super().__init__(str(exc))
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +37,34 @@ def _vod_dict(task: Any) -> Dict[str, Any]:
     return {key: task[key] for key in task.keys()}
 
 
-def _download_to_disk(vod: Dict[str, Any], config: Dict[str, Any]) -> str:
+def _extract_audio(video_path: str, config: Dict[str, Any]) -> Optional[str]:
+    """Extract an audio-only m4a file from a downloaded video using ffmpeg."""
+    if not config.get("archive", {}).get("extract_audio", False):
+        return None
+    audio_path = os.path.splitext(video_path)[0] + ".m4a"
+    if os.path.exists(audio_path):
+        return os.path.abspath(audio_path)
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", video_path,
+                "-vn", "-acodec", "copy", "-map", "0:a:0?",
+                audio_path,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        if os.path.isfile(audio_path) and os.path.getsize(audio_path) > 0:
+            logger.info("Extracted audio to %s", audio_path)
+            return os.path.abspath(audio_path)
+        logger.warning("ffmpeg produced an empty audio file for %s", video_path)
+        return None
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        logger.warning("Audio extraction failed for %s: %s", video_path, exc)
+        return None
+
+
+def _download_to_disk(vod: Dict[str, Any], config: Dict[str, Any], height: Optional[int] = None) -> str:
     archive = config.get("archive", {})
     root = os.path.abspath(os.path.expanduser(archive.get("download_path", "VODs")))
     temporary_root = os.path.abspath(os.path.expanduser(archive.get("temp_path", os.path.join(root, ".tmp"))))
@@ -50,10 +85,20 @@ def _download_to_disk(vod: Dict[str, Any], config: Dict[str, Any]) -> str:
         "%(upload_date)s - %(title)s [%(id)s].%(ext)s",
     )
     output_template = os.path.join(temporary_dir, template)
-    command = build_download_command(vod["url"], output_template, config)
+    command = build_download_command(vod["url"], output_template, config, height=height)
     logger.info("Downloading VOD %s to temporary storage", vod["id"])
-    try:
-        completed = subprocess.run(command, check=True, capture_output=True, text=True)
+    max_retries = max(1, int(config.get("archive", {}).get("download_retries", 3)))
+    last_error = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300, cwd=_temp_path())
+            break
+        except Exception as exc:
+            last_error = exc
+            if attempt < max_retries:
+                logger.warning("Download attempt %s/%s failed for VOD %s; retrying", attempt, max_retries, vod["id"])
+                continue
+            raise
         printed_paths = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
         if not printed_paths:
             raise RuntimeError("yt-dlp completed without reporting the downloaded file path")
@@ -72,43 +117,64 @@ def _download_to_disk(vod: Dict[str, Any], config: Dict[str, Any]) -> str:
             os.rmdir(temporary_dir)
         except OSError:
             pass
+
+        # Extract audio if enabled
+        audio_path = _extract_audio(final_path, config)
+        if audio_path:
+            try:
+                from app.models.database import KickDB
+                db_path = config.get("database", {}).get("path", "data/kickarr.db")
+                with KickDB(db_path) as db:
+                    db.update_audio_path(vod["id"], audio_path)
+            except Exception:
+                logger.exception("Failed to persist audio path for %s", vod["id"])
+
         return os.path.abspath(final_path)
-    except Exception:
-        shutil.rmtree(temporary_dir, ignore_errors=True)
-        raise
 
 
-def _get_or_download(vod: Dict[str, Any], config: Dict[str, Any], db: KickDB) -> str:
+
+def _get_or_download(vod: Dict[str, Any], config: Dict[str, Any], db: KickDB, height: Optional[int] = None) -> str:
     existing = vod.get("local_path")
     if existing and os.path.isfile(existing):
         logger.info("Reusing staged VOD %s at %s", vod["id"], existing)
         return existing
-    file_path = _download_to_disk(vod, config)
+    file_path = _download_to_disk(vod, config, height=height)
     db.update_local_path(vod["id"], file_path)
     vod["local_path"] = file_path
     return file_path
 
 
-def _upload_file(vod: Dict[str, Any], file_path: str, backends: List[Any], db: KickDB) -> None:
+def _resolutions(config: Dict[str, Any]) -> List[int]:
+    raw = config.get("archive", {}).get("resolutions")
+    if raw:
+        return [int(r) for r in raw]
+    return [int(config.get("quality", {}).get("max_height", 1080))]
+
+
+def _kind_for_height(height: int) -> str:
+    return "%dp" % height
+
+
+def _upload_file(vod: Dict[str, Any], file_path: str, backends: List[Any], db: KickDB, kind: str = "main") -> None:
     required_failures = []
-    existing_names = {row["backend"] for row in db.get_archives(vod["id"])}
+    existing = {(row["backend"], row["kind"]) for row in db.get_archives(vod["id"])}
     for backend, required in backends:
-        if backend.name in existing_names:
-            logger.info("VOD %s already has an archive reference for %s; skipping duplicate upload", vod["id"], backend.name)
+        if (backend.name, kind) in existing:
+            logger.info("VOD %s already has an archive reference for %s/%s; skipping duplicate upload", vod["id"], backend.name, kind)
             continue
         try:
             if getattr(backend, "supports_segment_resume", False):
-                segments = db.get_archive_segments(vod["id"], backend.name)
+                segments = db.get_archive_segments(vod["id"], backend.name, kind=kind)
                 result = backend.upload(
                     file_path,
                     vod,
                     completed_segments=segments,
-                    on_segment=lambda index, part: db.save_archive_segment(vod["id"], backend.name, index, part),
+                    on_segment=lambda index, part: db.save_archive_segment(vod["id"], backend.name, index, part, kind=kind),
                 )
             else:
                 result = backend.upload(file_path, vod)
-            db.save_archive_result(vod["id"], result)
-            logger.info("Archived VOD %s with %s", vod["id"], result.backend)
+            db.save_archive_result(vod["id"], result, kind=kind)
+            logger.info("Archived VOD %s with %s/%s", vod["id"], result.backend, kind)
         except Exception as exc:
             logger.exception("Archive backend %s failed for VOD %s", getattr(backend, "name", "unknown"), vod["id"])
             if required:
@@ -121,25 +187,123 @@ def _upload_stream(vod: Dict[str, Any], config: Dict[str, Any], backends: List[A
     if len(backends) != 1 or not callable(getattr(backends[0][0], "upload_stream", None)):
         raise RuntimeError("Streaming requires exactly one backend with upload_stream support")
     backend = backends[0][0]
-    name = "%s - %s.ts" % (
-        _safe_name(vod.get("streamer", "Kick"))[:80],
-        _safe_name(vod.get("title", vod["id"]))[:150],
-    )
-    source = start_stream(vod["url"], config, name)
+    resolutions = _resolutions(config)
+    save_metadata = bool(config.get("archive", {}).get("save_metadata", True))
+    failures = []
+    successes = 0
+    for height in resolutions:
+        kind = _kind_for_height(height)
+        existing = {(row["backend"], row["kind"]) for row in db.get_archives(vod["id"])}
+        if (backend.name, kind) in existing:
+            logger.info("VOD %s already archived as %s/%s; skipping", vod["id"], backend.name, kind)
+            successes += 1
+            continue
+        name = "%s - %sp - %s.ts" % (
+            _safe_name(vod.get("streamer", "Kick"))[:80],
+            height,
+            _safe_name(vod.get("title", vod["id"]))[:120],
+        )
+        max_stream_retries = max(1, int(config.get("archive", {}).get("stream_retries", 2)))
+        stream_ok = False
+        last_stream_error = None
+        for attempt in range(1, max_stream_retries + 1):
+            source = start_stream(vod["url"], config, name, height=height)
+            try:
+                if getattr(backend, "supports_segment_resume", False):
+                    segments = db.get_archive_segments(vod["id"], backend.name, kind=kind)
+                    result = backend.upload_stream(
+                        source,
+                        vod,
+                        completed_segments=segments,
+                        on_segment=lambda index, part, k=kind: db.save_archive_segment(vod["id"], backend.name, index, part, kind=k),
+                    )
+                else:
+                    result = backend.upload_stream(source, vod)
+                db.save_archive_result(vod["id"], result, kind=kind)
+                logger.info("Archived VOD %s as %s/%s", vod["id"], result.backend, kind)
+                successes += 1
+                stream_ok = True
+                if save_metadata:
+                    _upload_metadata(vod, config, backend, db, kind)
+                break
+            except PermanentArchiveError as exc:
+                asyncio.run(source.close())
+                raise _PermanentStreamError(exc) from exc
+            except Exception as exc:
+                last_stream_error = exc
+                asyncio.run(source.close())
+                if attempt < max_stream_retries:
+                    logger.warning("Stream attempt %s/%s failed for VOD %s resolution %sp; retrying", attempt, max_stream_retries, vod["id"], height)
+                    continue
+                logger.exception("Stream upload failed for VOD %s resolution %sp", vod["id"], height)
+                failures.append(last_stream_error)
+    if successes == 0 and failures:
+        raise RuntimeError("All resolution uploads failed") from failures[0]
+    if failures:
+        logger.warning("VOD %s archived with %d/%d resolutions; %d failed", vod["id"], successes, len(resolutions), len(failures))
+
+
+def _upload_metadata(vod: Dict[str, Any], config: Dict[str, Any], backend: Any, db: KickDB, kind: str) -> None:
+    """Upload a small JSON sidecar with VOD metadata for the given resolution."""
+    metadata = {
+        "id": vod.get("id"),
+        "streamer": vod.get("streamer"),
+        "title": vod.get("title"),
+        "url": vod.get("url"),
+        "resolution": kind,
+        "archived_at": __import__("datetime").datetime.utcnow().isoformat() + "Z",
+    }
+    payload = json.dumps(metadata, indent=2).encode("utf-8")
+    meta_kind = "%s-meta" % kind
+    existing = {(row["backend"], row["kind"]) for row in db.get_archives(vod["id"])}
+    if (backend.name, meta_kind) in existing:
+        return
+    source = _BytesStream(payload, "%s.metadata.json" % _safe_name(vod.get("title", vod["id"]))[:120])
     try:
-        if getattr(backend, "supports_segment_resume", False):
-            segments = db.get_archive_segments(vod["id"], backend.name)
-            result = backend.upload_stream(
-                source,
-                vod,
-                completed_segments=segments,
-                on_segment=lambda index, part: db.save_archive_segment(vod["id"], backend.name, index, part),
-            )
-        else:
-            result = backend.upload_stream(source, vod)
-        db.save_archive_result(vod["id"], result)
+        result = backend.upload_stream(source, vod)
+        db.save_archive_result(vod["id"], result, kind=meta_kind)
+        logger.info("Uploaded metadata sidecar for VOD %s as %s/%s", vod["id"], backend.name, meta_kind)
+    except Exception:
+        logger.exception("Metadata upload failed for VOD %s/%s", vod["id"], meta_kind)
+
+
+def _upload_disk(vod: Dict[str, Any], config: Dict[str, Any], backends: List[Any], db: KickDB, extensions: Any) -> None:
+    """Download and upload each configured resolution to disk-based backends."""
+    resolutions = _resolutions(config)
+    save_metadata = bool(config.get("archive", {}).get("save_metadata", True))
+    file_paths = []
+    successes = 0
+    failures = []
+    try:
+        for height in resolutions:
+            kind = _kind_for_height(height)
+            db.update_status(vod["id"], "downloading")
+            file_path = _get_or_download(vod, config, db, height=height)
+            file_paths.append(file_path)
+            extensions.emit("after_download", vod, file_path=file_path)
+            db.update_status(vod["id"], "uploading")
+            try:
+                _upload_file(vod, file_path, backends, db, kind=kind)
+                successes += 1
+                if save_metadata:
+                    for backend, _ in backends:
+                        _upload_metadata(vod, config, backend, db, kind)
+            except Exception as exc:
+                logger.exception("Disk upload failed for VOD %s resolution %sp", vod["id"], height)
+                failures.append(exc)
     finally:
-        asyncio.run(source.close())
+        # Clean up local copies unless keep_local is enabled.
+        if not config.get("archive", {}).get("keep_local", True):
+            for file_path in file_paths:
+                try:
+                    os.remove(file_path)
+                except OSError:
+                    logger.exception("Could not remove local VOD after upload: %s", file_path)
+            db.update_local_path(vod["id"], None)
+    if successes == 0 and failures:
+        raise RuntimeError("All resolution uploads failed") from failures[0]
+    if failures:
+        logger.warning("VOD %s archived with %d/%d resolutions; %d failed", vod["id"], successes, len(resolutions), len(failures))
 
 
 def process_queue(config: Dict[str, Any]) -> None:
@@ -164,9 +328,11 @@ def process_queue(config: Dict[str, Any]) -> None:
             logger.exception("Archive backend setup is incomplete; leaving VOD %s pending", v_id)
             return
 
-        existing_names = {row["backend"] for row in db.get_archives(v_id)}
-        required_names = {backend.name for backend, required in backends if required}
-        if required_names.issubset(existing_names):
+        resolutions = _resolutions(config)
+        kinds = [_kind_for_height(h) for h in resolutions]
+        existing = {(row["backend"], row["kind"]) for row in db.get_archives(v_id)}
+        required = {(backend.name, kind) for backend, required in backends if required for kind in kinds}
+        if required.issubset(existing):
             db.update_status(v_id, "completed")
             logger.info("VOD %s already has all required archive references", v_id)
             return
@@ -188,25 +354,15 @@ def process_queue(config: Dict[str, Any]) -> None:
                 db.update_status(v_id, "streaming")
                 try:
                     _upload_stream(vod, config, backends, db)
-                except PermanentArchiveError:
-                    raise
+                except _PermanentStreamError as exc:
+                    raise exc.exc from exc
                 except Exception:
                     if not config.get("archive", {}).get("fallback_to_disk", True):
                         raise
                     logger.exception("Direct stream/upload failed for %s; retrying via disk", v_id)
-                    db.update_status(v_id, "downloading")
-                    file_path = _get_or_download(vod, config, db)
-                    extensions.emit("after_download", vod, file_path=file_path)
-                    db.update_status(v_id, "uploading")
-                    _upload_file(vod, file_path, backends, db)
-                    _finish_local_file(v_id, file_path, config, db)
+                    _upload_disk(vod, config, backends, db, extensions)
             else:
-                db.update_status(v_id, "downloading")
-                file_path = _get_or_download(vod, config, db)
-                extensions.emit("after_download", vod, file_path=file_path)
-                db.update_status(v_id, "uploading")
-                _upload_file(vod, file_path, backends, db)
-                _finish_local_file(v_id, file_path, config, db)
+                _upload_disk(vod, config, backends, db, extensions)
 
             extensions.emit("after_upload", vod, archives=db.get_archives(v_id))
             db.update_status(v_id, "completed")

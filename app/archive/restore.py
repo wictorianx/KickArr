@@ -30,8 +30,19 @@ def main() -> int:
         }
         with KickDB(db_path) as db:
             references = db.get_archives(args.vod_id)
+        # Prefer the highest-resolution archive when multiple exist.
+        def _height(row: Any) -> int:
+            kind = str(row["kind"] or "main")
+            if kind.endswith("p"):
+                try:
+                    return int(kind[:-1])
+                except ValueError:
+                    return 0
+            return 0
+
         reference = next(
-            (row for row in references if row["backend"] in backends and row["remote_id"]),
+            (row for row in sorted(references, key=_height, reverse=True)
+             if row["backend"] in backends and row["remote_id"]),
             None,
         )
         if reference is None:
