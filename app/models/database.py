@@ -160,19 +160,39 @@ class KickDB:
             logger.error("Failed to fetch pending VODs: %s", e)
             return []
 
-    def claim_next_task(self) -> Optional[sqlite3.Row]:
-        """Atomically claims and returns the next pending VOD task (FIFO).
+    def claim_next_task(self, streamer_slugs: Optional[List[str]] = None) -> Optional[sqlite3.Row]:
+        """Atomically claims and returns the next pending VOD task.
+
+        Tasks are claimed in streamer priority order (matching the order of
+        ``streamer_slugs`` from config), then by ``created_at`` (FIFO) within
+        each streamer. If ``streamer_slugs`` is omitted, falls back to pure FIFO.
 
         Uses UPDATE ... RETURNING so concurrent scheduler instances cannot
         both pick up the same task. The claimed task is set to 'downloading';
         recover_interrupted() resets any stale 'downloading' tasks on restart.
         """
         try:
-            cursor = self.conn.execute(
-                "UPDATE vods SET status = 'downloading' WHERE id = ("
-                "SELECT id FROM vods WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
-                ") RETURNING *"
-            )
+            if streamer_slugs:
+                # Build a CASE expression that maps each streamer to its priority index.
+                case_parts = []
+                params: List[Any] = []
+                for idx, slug in enumerate(streamer_slugs):
+                    case_parts.append("WHEN streamer = ? THEN ?")
+                    params.extend([slug, idx])
+                case_expr = "CASE " + " ".join(case_parts) + " ELSE 9999 END"
+                sql = (
+                    "UPDATE vods SET status = 'downloading' WHERE id = ("
+                    "SELECT id FROM vods WHERE status = 'pending' "
+                    "ORDER BY " + case_expr + ", created_at ASC LIMIT 1"
+                    ") RETURNING *"
+                )
+                cursor = self.conn.execute(sql, params)
+            else:
+                cursor = self.conn.execute(
+                    "UPDATE vods SET status = 'downloading' WHERE id = ("
+                    "SELECT id FROM vods WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
+                    ") RETURNING *"
+                )
             row = cursor.fetchone()
             if row:
                 self.conn.commit()

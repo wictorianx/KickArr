@@ -11,7 +11,14 @@ from app.archive.base import PermanentArchiveError
 from app.archive.extensions import ExtensionManager
 from app.archive.factory import create_backends
 from app.core.active_hours import within_active_hours
-from app.downloaders.ytdlp import build_download_command, start_stream, _BytesStream, _temp_path
+from app.downloaders.ytdlp import (
+    build_download_command,
+    start_stream,
+    _BytesStream,
+    _temp_path_from_config,
+    _TeeStream,
+    _SubprocessPipeStream,
+)
 from app.models.database import KickDB
 
 
@@ -20,6 +27,7 @@ class _PermanentStreamError(Exception):
     def __init__(self, exc: PermanentArchiveError):
         self.exc = exc
         super().__init__(str(exc))
+
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +99,9 @@ def _download_to_disk(vod: Dict[str, Any], config: Dict[str, Any], height: Optio
     last_error = None
     for attempt in range(1, max_retries + 1):
         try:
-            completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300, cwd=_temp_path())
+            temp_path = _temp_path_from_config(config)
+            os.makedirs(temp_path, exist_ok=True)
+            completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300, cwd=temp_path)
             break
         except Exception as exc:
             last_error = exc
@@ -130,7 +140,6 @@ def _download_to_disk(vod: Dict[str, Any], config: Dict[str, Any], height: Optio
                 logger.exception("Failed to persist audio path for %s", vod["id"])
 
         return os.path.abspath(final_path)
-
 
 
 def _get_or_download(vod: Dict[str, Any], config: Dict[str, Any], db: KickDB, height: Optional[int] = None) -> str:
@@ -183,18 +192,119 @@ def _upload_file(vod: Dict[str, Any], file_path: str, backends: List[Any], db: K
         raise RuntimeError("One or more required archive backends failed") from required_failures[0]
 
 
+class _ChunkIteratorSource:
+    """Wrap an async chunk iterator as a stream source with filename and close."""
+
+    def __init__(self, chunk_iterator, filename: str):
+        self._iterator = chunk_iterator
+        self.filename = filename
+
+    async def chunks(self):
+        async for chunk in self._iterator:
+            yield chunk
+
+    async def close(self) -> None:
+        return None
+
+
+async def _feed_ffmpeg_stdin(tee: _TeeStream, ffmpeg_proc: subprocess.Popen) -> None:
+    """Feed audio chunks from the tee into ffmpeg's stdin."""
+    loop = asyncio.get_running_loop()
+    try:
+        async for chunk in tee.audio_chunks():
+            await loop.run_in_executor(None, ffmpeg_proc.stdin.write, chunk)
+            await loop.run_in_executor(None, ffmpeg_proc.stdin.flush)
+    finally:
+        await loop.run_in_executor(None, ffmpeg_proc.stdin.close)
+
+
+async def _upload_stream_with_audio(
+    source: Any,
+    vod: Dict[str, Any],
+    config: Dict[str, Any],
+    backend: Any,
+    db: KickDB,
+    height: int,
+    kind: str,
+) -> tuple:
+    """Upload video and extract/upload audio in parallel from one yt-dlp stream.
+
+    No complete VOD is written to disk. The stream is teed: video goes straight
+    to Telegram, audio is piped through ffmpeg (copy codec) and uploaded as a
+    separate archive kind.
+    """
+    tee = _TeeStream(source)
+
+    ffmpeg_proc = subprocess.Popen(
+        [
+            "ffmpeg", "-y",
+            "-i", "pipe:0",
+            "-vn", "-acodec", "copy",
+            "-f", "matroska",
+            "pipe:1",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    feed_task = asyncio.create_task(_feed_ffmpeg_stdin(tee, ffmpeg_proc))
+
+    try:
+        # Upload video while ffmpeg consumes audio chunks in the background.
+        video_name = "%s - %sp - %s.ts" % (
+            _safe_name(vod.get("streamer", "Kick"))[:80],
+            height,
+            _safe_name(vod.get("title", vod["id"]))[:120],
+        )
+        video_source = _ChunkIteratorSource(tee.video_chunks(), video_name)
+        segments = db.get_archive_segments(vod["id"], backend.name, kind=kind)
+        video_result = await backend._upload_source(
+            video_source,
+            vod,
+            completed_segments=segments,
+            on_segment=lambda index, part, k=kind: db.save_archive_segment(vod["id"], backend.name, index, part, kind=k),
+        )
+
+        # Video upload done; ffmpeg has all audio input. Close stdin and upload audio.
+        await feed_task
+
+        audio_kind = "%s-audio" % kind
+        audio_name = "%s - %sp - audio.mka" % (
+            _safe_name(vod.get("streamer", "Kick"))[:80],
+            height,
+            _safe_name(vod.get("title", vod["id"]))[:120],
+        )
+        audio_segments = db.get_archive_segments(vod["id"], backend.name, kind=audio_kind)
+        audio_source = _SubprocessPipeStream(ffmpeg_proc, audio_name)
+        audio_result = await backend._upload_source(
+            audio_source,
+            vod,
+            completed_segments=audio_segments,
+            on_segment=lambda index, part, k=audio_kind: db.save_archive_segment(vod["id"], backend.name, index, part, kind=k),
+        )
+
+        return video_result, audio_result
+    finally:
+        await tee.close()
+        if ffmpeg_proc.poll() is None:
+            ffmpeg_proc.terminate()
+
+
 def _upload_stream(vod: Dict[str, Any], config: Dict[str, Any], backends: List[Any], db: KickDB) -> None:
     if len(backends) != 1 or not callable(getattr(backends[0][0], "upload_stream", None)):
         raise RuntimeError("Streaming requires exactly one backend with upload_stream support")
     backend = backends[0][0]
     resolutions = _resolutions(config)
     save_metadata = bool(config.get("archive", {}).get("save_metadata", True))
+    extract_audio = bool(config.get("archive", {}).get("extract_audio", False))
     failures = []
     successes = 0
     for height in resolutions:
         kind = _kind_for_height(height)
+        audio_kind = "%s-audio" % kind
         existing = {(row["backend"], row["kind"]) for row in db.get_archives(vod["id"])}
-        if (backend.name, kind) in existing:
+        if (backend.name, kind) in existing and (not extract_audio or (backend.name, audio_kind) in existing):
             logger.info("VOD %s already archived as %s/%s; skipping", vod["id"], backend.name, kind)
             successes += 1
             continue
@@ -209,23 +319,37 @@ def _upload_stream(vod: Dict[str, Any], config: Dict[str, Any], backends: List[A
         for attempt in range(1, max_stream_retries + 1):
             source = start_stream(vod["url"], config, name, height=height)
             try:
-                if getattr(backend, "supports_segment_resume", False):
-                    segments = db.get_archive_segments(vod["id"], backend.name, kind=kind)
-                    result = backend.upload_stream(
-                        source,
-                        vod,
-                        completed_segments=segments,
-                        on_segment=lambda index, part, k=kind: db.save_archive_segment(vod["id"], backend.name, index, part, kind=k),
+                if extract_audio:
+                    video_result, audio_result = asyncio.run(
+                        _upload_stream_with_audio(source, vod, config, backend, db, height, kind)
                     )
+                    db.save_archive_result(vod["id"], video_result, kind=kind)
+                    db.save_archive_result(vod["id"], audio_result, kind=audio_kind)
+                    logger.info("Archived VOD %s as %s/%s and %s/%s", vod["id"], video_result.backend, kind, audio_result.backend, audio_kind)
+                    successes += 1
+                    stream_ok = True
+                    if save_metadata:
+                        _upload_metadata(vod, config, backend, db, kind)
+                        _upload_metadata(vod, config, backend, db, audio_kind)
+                    break
                 else:
-                    result = backend.upload_stream(source, vod)
-                db.save_archive_result(vod["id"], result, kind=kind)
-                logger.info("Archived VOD %s as %s/%s", vod["id"], result.backend, kind)
-                successes += 1
-                stream_ok = True
-                if save_metadata:
-                    _upload_metadata(vod, config, backend, db, kind)
-                break
+                    if getattr(backend, "supports_segment_resume", False):
+                        segments = db.get_archive_segments(vod["id"], backend.name, kind=kind)
+                        result = backend.upload_stream(
+                            source,
+                            vod,
+                            completed_segments=segments,
+                            on_segment=lambda index, part, k=kind: db.save_archive_segment(vod["id"], backend.name, index, part, kind=k),
+                        )
+                    else:
+                        result = backend.upload_stream(source, vod)
+                    db.save_archive_result(vod["id"], result, kind=kind)
+                    logger.info("Archived VOD %s as %s/%s", vod["id"], result.backend, kind)
+                    successes += 1
+                    stream_ok = True
+                    if save_metadata:
+                        _upload_metadata(vod, config, backend, db, kind)
+                    break
             except PermanentArchiveError as exc:
                 asyncio.run(source.close())
                 raise _PermanentStreamError(exc) from exc
@@ -312,8 +436,9 @@ def process_queue(config: Dict[str, Any]) -> None:
         logger.info("Outside the active archive window; no new VOD will be started")
         return
 
+    streamer_slugs = config.get("streamers", [])
     with KickDB(_database_path(config)) as db:
-        task = db.claim_next_task()
+        task = db.claim_next_task(streamer_slugs=streamer_slugs)
         if not task:
             return
 

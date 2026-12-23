@@ -80,9 +80,17 @@ def _max_height(config: Dict[str, Any]) -> int:
     return int(config.get("quality", {}).get("max_height", 1080))
 
 
+def _temp_path_from_config(config: Dict[str, Any]) -> str:
+    archive = config.get("archive", {})
+    root = os.path.abspath(os.path.expanduser(archive.get("download_path", "VODs")))
+    temp_rel = archive.get("temp_path", os.path.join(root, ".tmp"))
+    return os.path.abspath(os.path.expanduser(temp_rel))
+
+
 def build_download_command(url: str, output_template: str, config: Dict[str, Any], height: Optional[int] = None) -> List[str]:
     max_height = height if height is not None else _max_height(config)
     yt_dlp = _yt_dlp_path(config)
+    temp_path = _temp_path_from_config(config)
     return [
         yt_dlp, url,
         "-o", output_template,
@@ -94,7 +102,7 @@ def build_download_command(url: str, output_template: str, config: Dict[str, Any
         "--no-progress",
         "--no-simulate",
         "--print", "after_move:filepath",
-        "--paths", "temp:/home/pi/repos/kickarr/VODs/.tmp",
+        "--paths", "temp:" + temp_path,
     ]
 
 
@@ -106,6 +114,10 @@ def build_stream_command(url: str, config: Dict[str, Any], height: Optional[int]
     """
     max_height = height if height is not None else _max_height(config)
     yt_dlp = _yt_dlp_path(config)
+    temp_path = _temp_path_from_config(config)
+    concurrent_fragments = str(
+        config.get("archive", {}).get("concurrent_fragments", 4)
+    )
     return [
         yt_dlp, url,
         "-o", "-",
@@ -114,25 +126,33 @@ def build_stream_command(url: str, config: Dict[str, Any], height: Optional[int]
         "--no-part",
         "--no-warnings",
         "--quiet",
-        "--concurrent-fragments", "8",
+        "--concurrent-fragments", concurrent_fragments,
         "--retries", "10",
         "--fragment-retries", "10",
-        "--paths", "temp:/home/pi/repos/kickarr/VODs/.tmp",
+        "--paths", "temp:" + temp_path,
     ]
 
 
 def _temp_path() -> str:
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "VODs", ".tmp")
+    # Deprecated: use _temp_path_from_config(config) instead.
+    # Kept for backward compatibility with any callers that don't pass config.
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "VODs",
+        ".tmp",
+    )
 
 
 def start_stream(url: str, config: Dict[str, Any], filename: str, height: Optional[int] = None) -> YtDlpStream:
     command = build_stream_command(url, config, height=height)
+    temp_path = _temp_path_from_config(config)
+    os.makedirs(temp_path, exist_ok=True)
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
-        cwd=_temp_path(),
+        cwd=temp_path,
     )
     return YtDlpStream(
         process,
@@ -160,3 +180,96 @@ class _BytesStream:
 
     async def close(self) -> None:
         return None
+
+
+class _TeeStream:
+    """Tee one async byte source to two independent chunk streams with backpressure.
+
+    Each chunk from the source is delivered to both ``video_chunks()`` and
+    ``audio_chunks()``. Bounded queues prevent unbounded memory growth when one
+    consumer is slower than the other.
+    """
+
+    def __init__(self, source: Any, max_queue_size: int = 8):
+        self.source = source
+        self._video_queue: asyncio.Queue = asyncio.Queue(maxsize=max_queue_size)
+        self._audio_queue: asyncio.Queue = asyncio.Queue(maxsize=max_queue_size)
+        self._tee_task: Optional[asyncio.Task] = None
+        self._started = False
+
+    async def _tee(self) -> None:
+        try:
+            async for chunk in self.source.chunks():
+                await self._video_queue.put(chunk)
+                await self._audio_queue.put(chunk)
+        except BaseException as exc:
+            await self._video_queue.put(exc)
+            await self._audio_queue.put(exc)
+            return
+        await self._video_queue.put(None)
+        await self._audio_queue.put(None)
+
+    def _ensure_started(self) -> None:
+        if not self._started:
+            self._tee_task = asyncio.create_task(self._tee())
+            self._started = True
+
+    async def video_chunks(self):
+        self._ensure_started()
+        while True:
+            chunk = await self._video_queue.get()
+            if chunk is None:
+                break
+            if isinstance(chunk, BaseException):
+                raise chunk
+            yield chunk
+
+    async def audio_chunks(self):
+        self._ensure_started()
+        while True:
+            chunk = await self._audio_queue.get()
+            if chunk is None:
+                break
+            if isinstance(chunk, BaseException):
+                raise chunk
+            yield chunk
+
+    async def close(self) -> None:
+        if self._tee_task and not self._tee_task.done():
+            await self._tee_task
+        await self.source.close()
+
+
+class _SubprocessPipeStream:
+    """Wrap a subprocess stdout pipe as an async chunk source."""
+
+    def __init__(self, process: subprocess.Popen, filename: str, chunk_size: int = 1024 * 1024):
+        self.process = process
+        self.filename = filename
+        self.chunk_size = chunk_size
+
+    async def chunks(self):
+        if self.process.stdout is None:
+            raise RuntimeError("subprocess stdout is not available")
+        loop = asyncio.get_running_loop()
+        while True:
+            chunk = await loop.run_in_executor(None, self.process.stdout.read, self.chunk_size)
+            if not chunk:
+                break
+            yield chunk
+        await loop.run_in_executor(None, self.process.stdout.close)
+        return_code = await loop.run_in_executor(None, self.process.wait)
+        if return_code:
+            raise subprocess.CalledProcessError(return_code, self.process.args)
+
+    async def close(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                loop = asyncio.get_running_loop()
+                await asyncio.wait_for(
+                    loop.run_in_executor(None, self.process.wait), timeout=10
+                )
+            except asyncio.TimeoutError:
+                self.process.kill()
+                await loop.run_in_executor(None, self.process.wait)
